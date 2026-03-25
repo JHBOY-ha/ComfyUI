@@ -981,6 +981,8 @@ class MMDiT(nn.Module):
                 if i < len(control_o):
                     add = control_o[i]
                     if add is not None:
+                        if add.device != x.device:
+                            add = add.to(x.device)
                         x += add
 
         x = self.final_layer(x, c_mod)  # (N, T, patch_size ** 2 * out_channels)

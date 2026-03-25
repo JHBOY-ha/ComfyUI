@@ -532,6 +532,9 @@ class LoadedModel:
     def __init__(self, model):
         self._set_model(model)
         self.device = model.load_device
+        self.devices = [model.load_device]
+        if hasattr(model, 'device_map') and model.device_map:
+            self.devices = list(set(model.device_map.values()))
         self.real_model = None
         self.currently_used = True
         self.model_finalizer = None
@@ -572,6 +575,18 @@ class LoadedModel:
             return self.model_memory()
 
     def model_load(self, lowvram_model_memory=0, force_patch_weights=False):
+        # Initialize model parallelism device map if --multi-gpu is enabled
+        if args.multi_gpu and hasattr(self.model, 'device_map') and self.model.device_map is None:
+            if hasattr(self.model, 'model') and self.model.model is not None:
+                import comfy.model_parallel
+                devices = comfy.model_parallel.get_available_devices()
+                if len(devices) > 1:
+                    self.model.device_map = comfy.model_parallel.generate_device_map(
+                        self.model.model, devices
+                    )
+                    self.devices = list(set(self.model.device_map.values()))
+                    logging.info(f"Model parallelism: splitting model across {len(self.devices)} devices")
+
         self.model.model_patches_to(self.device)
         self.model.model_patches_to(self.model.model_dtype())
 
@@ -770,14 +785,36 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
     total_pins_required = {}
     total_ram_required = {}
     for loaded_model in models_to_load:
-        device = loaded_model.device
-        total_memory_required[device] = total_memory_required.get(device, 0) + loaded_model.model_memory_required(device)
+        # For multi-GPU models, budget memory across all target devices
+        model_devices = getattr(loaded_model, 'devices', [loaded_model.device])
+        if len(model_devices) > 1 and hasattr(loaded_model.model, 'device_map') and loaded_model.model.device_map:
+            # Estimate memory per device from device map
+            import comfy.model_parallel
+            for dev in model_devices:
+                dev_mem = 0
+                for name, assigned_dev in loaded_model.model.device_map.items():
+                    if assigned_dev == dev:
+                        mod = None
+                        try:
+                            mod = dict(loaded_model.model.model.named_children()).get(name)
+                        except:
+                            pass
+                        if mod is not None:
+                            dev_mem += comfy.model_parallel._module_total_size(mod)
+                total_memory_required[dev] = total_memory_required.get(dev, 0) + dev_mem
+                total_pins_required[dev] = total_pins_required.get(dev, 0)
+                total_ram_required[dev] = total_ram_required.get(dev, 0)
+        else:
+            device = loaded_model.device
+            total_memory_required[device] = total_memory_required.get(device, 0) + loaded_model.model_memory_required(device)
+
         resident_memory, model_memory = loaded_model.model_mmap_residency()
         pinned_memory = loaded_model.model.pinned_memory_size()
         #FIXME: This can over-free the pins as it budgets to pin the entire model. We should
         #make this JIT to keep as much pinned as possible.
         pins_required = model_memory - pinned_memory
         ram_required = model_memory - resident_memory
+        device = loaded_model.device
         total_pins_required[device] = total_pins_required.get(device, 0) + pins_required
         total_ram_required[device] = total_ram_required.get(device, 0) + ram_required
 
@@ -806,7 +843,13 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
         lowvram_model_memory = 0
         if lowvram_available and (vram_set_state == VRAMState.LOW_VRAM or vram_set_state == VRAMState.NORMAL_VRAM) and not force_full_load:
             loaded_memory = loaded_model.model_loaded_memory()
-            current_free_mem = get_free_memory(torch_dev) + loaded_memory
+
+            # Multi-GPU: sum free memory across all target devices
+            model_devices = getattr(loaded_model, 'devices', [torch_dev])
+            if len(model_devices) > 1 and hasattr(model, 'device_map') and model.device_map:
+                current_free_mem = sum(get_free_memory(dev) for dev in model_devices) + loaded_memory
+            else:
+                current_free_mem = get_free_memory(torch_dev) + loaded_memory
 
             lowvram_model_memory = max(0, (current_free_mem - minimum_memory_required), min(current_free_mem * MIN_WEIGHT_MEMORY_RATIO, current_free_mem - minimum_inference_memory()))
             lowvram_model_memory = lowvram_model_memory - loaded_memory

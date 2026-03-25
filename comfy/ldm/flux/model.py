@@ -253,6 +253,8 @@ class Flux(nn.Module):
                 if i < len(control_i):
                     add = control_i[i]
                     if add is not None:
+                        if add.device != img.device:
+                            add = add.to(img.device)
                         img[:, :add.shape[1]] += add
 
         if img.dtype == torch.float16:
@@ -300,6 +302,8 @@ class Flux(nn.Module):
                 if i < len(control_o):
                     add = control_o[i]
                     if add is not None:
+                        if add.device != img.device:
+                            add = add.to(img.device)
                         img[:, txt.shape[1] : txt.shape[1] + add.shape[1], ...] += add
 
         img = img[:, txt.shape[1] :, ...]

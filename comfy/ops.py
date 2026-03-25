@@ -225,7 +225,11 @@ def cast_bias_weight(s, input=None, dtype=None, device=None, bias_dtype=None, of
     non_blocking = comfy.model_management.device_supports_non_blocking(device)
 
     if hasattr(s, "_v"):
-        return cast_bias_weight_with_vbar(s, dtype, device, bias_dtype, non_blocking, compute_dtype, want_requant)
+        # For cross-GPU transfers (model parallelism), bypass vbar and use standard path
+        if hasattr(s.weight, 'device') and s.weight.device != device and not comfy.model_management.is_device_cpu(s.weight.device) and not comfy.model_management.is_device_cpu(device):
+            pass  # fall through to standard cast path below
+        else:
+            return cast_bias_weight_with_vbar(s, dtype, device, bias_dtype, non_blocking, compute_dtype, want_requant)
 
     if offloadable and (device != s.weight.device or
                         (s.bias is not None and device != s.bias.device)):

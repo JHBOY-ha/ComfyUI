@@ -253,6 +253,8 @@ class ModelPatcher:
         self.patches_uuid = uuid.uuid4()
         self.parent = None
         self.pinned = set()
+        self.device_map = None  # dict[str, torch.device] for model parallelism
+        self._activation_hooks = []  # forward pre-hook handles for device transfers
 
         self.attachments: dict[str] = {}
         self.additional_models: dict[str, list[ModelPatcher]] = {}
@@ -341,6 +343,7 @@ class ModelPatcher:
 
         n.object_patches = self.object_patches.copy()
         n.weight_wrapper_patches = self.weight_wrapper_patches.copy()
+        n.device_map = self.device_map
         n.model_options = comfy.utils.deepcopy_list_dict(self.model_options)
         n.parent = self
 
@@ -854,18 +857,30 @@ class ModelPatcher:
                     if m.comfy_patched_weights == True:
                         continue
 
+                # Determine target device: use device_map if available
+                if self.device_map is not None:
+                    import comfy.model_parallel
+                    module_device = comfy.model_parallel.get_device_for_module(self.device_map, n) or device_to
+                else:
+                    module_device = device_to
+
                 for param in params:
                     key = key_param_name_to_key(n, param)
                     self.unpin_weight(key)
-                    self.patch_weight_to_device(key, device_to=device_to)
-                if comfy.model_management.is_device_cuda(device_to):
-                    torch.cuda.synchronize()
+                    self.patch_weight_to_device(key, device_to=module_device)
+                if comfy.model_management.is_device_cuda(module_device):
+                    torch.cuda.synchronize(module_device)
 
                 logging.debug("lowvram: loaded module regularly {} {}".format(n, m))
                 m.comfy_patched_weights = True
 
             for x in load_completely:
-                x[2].to(device_to)
+                if self.device_map is not None:
+                    import comfy.model_parallel
+                    module_device = comfy.model_parallel.get_device_for_module(self.device_map, x[1]) or device_to
+                else:
+                    module_device = device_to
+                x[2].to(module_device)
 
             for x in offloaded:
                 n = x[1]
@@ -881,7 +896,14 @@ class ModelPatcher:
                 logging.info("loaded completely; {} {:.2f} MB loaded, full load: {}".format(usable_stat, mem_counter / (1024 * 1024), full_load))
                 self.model.model_lowvram = False
                 if full_load:
-                    self.model.to(device_to)
+                    if self.device_map is not None:
+                        # Multi-GPU full load: move each top-level child to its assigned device
+                        import comfy.model_parallel
+                        for name, child in self.model.named_children():
+                            child_device = comfy.model_parallel.get_device_for_module(self.device_map, name) or device_to
+                            child.to(child_device)
+                    else:
+                        self.model.to(device_to)
                     mem_counter = self.model_size()
 
             self.model.lowvram_patch_counter += patch_counter
@@ -889,6 +911,11 @@ class ModelPatcher:
             self.model.model_loaded_weight_memory = mem_counter
             self.model.model_offload_buffer_memory = offload_buffer
             self.model.current_weight_patches_uuid = self.patches_uuid
+
+            # Install activation transfer hooks for model parallelism
+            if self.device_map is not None:
+                import comfy.model_parallel
+                self._activation_hooks = comfy.model_parallel.install_activation_hooks(self.model, self.device_map)
 
             for callback in self.get_all_callbacks(CallbacksMP.ON_LOAD):
                 callback(self, device_to, lowvram_model_memory, force_patch_weights, full_load)
@@ -914,6 +941,11 @@ class ModelPatcher:
 
     def unpatch_model(self, device_to=None, unpatch_weights=True):
         self.eject_model()
+        # Remove model parallelism activation hooks
+        for h in self._activation_hooks:
+            h.remove()
+        self._activation_hooks = []
+
         if unpatch_weights:
             self.unpatch_hooks()
             self.unpin_all_weights()
